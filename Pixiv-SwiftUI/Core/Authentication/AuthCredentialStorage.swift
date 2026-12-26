@@ -67,24 +67,40 @@ enum AuthCredentialStorage {
         }
     }
 
-    /// 加载账号凭证，并识别首次解锁前 Keychain 不可访问的锁定状态
+    /// 加载账号凭证，并识别首次解锁前 Keychain 不可访问或临时读取失败的状态
     static func loadTokens(userId: String) -> AuthCredentialLoadResult {
-        var keychainLocked = false
+        var keychainUnavailable = false
+        var loadedFromFallback = false
 
         func loadKeychainItem(_ type: KeychainHelper.AuthTokenType) -> String? {
-            do {
-                return try KeychainHelper.load(
-                    service: KeychainHelper.Service.authTokens,
-                    account: KeychainHelper.accountKey(userId: userId, type: type)
-                )
-            } catch let error as KeychainError where error.isInteractionNotAllowed {
-                keychainLocked = true
-                AppLog.auth.debug("Keychain locked before first unlock for \(userId, privacy: .public) (\(type.rawValue, privacy: .public))")
-                return nil
-            } catch {
-                AppLog.auth.error("Failed to load keychain item \(type.rawValue, privacy: .public) for \(userId, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                return nil
+            let services = KeychainHelper.Service.authTokenSearchOrder
+            for (index, service) in services.enumerated() {
+                for attempt in 0..<2 {
+                    do {
+                        if let value = try KeychainHelper.load(
+                            service: service,
+                            account: KeychainHelper.accountKey(userId: userId, type: type)
+                        ) {
+                            if index > 0 { loadedFromFallback = true }
+                            return value
+                        }
+                        break
+                    } catch let error as KeychainError where error.isTransientReadFailure {
+                        if attempt == 0 {
+                            Thread.sleep(forTimeInterval: 0.1)
+                            continue
+                        }
+                        keychainUnavailable = true
+                        AppLog.auth.error("Keychain temporarily unavailable for \(userId, privacy: .public) (\(type.rawValue, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+                        return nil
+                    } catch {
+                        keychainUnavailable = true
+                        AppLog.auth.error("Failed to load keychain item \(type.rawValue, privacy: .public) for \(userId, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        return nil
+                    }
+                }
             }
+            return nil
         }
 
         let keychainAccessToken = loadKeychainItem(.accessToken)
@@ -100,7 +116,7 @@ enum AuthCredentialStorage {
                 tokenExpiryISO8601: keychainExpiry
             )
 
-            if !UserDefaults.standard.bool(forKey: migrationKeyPrefix + userId) {
+            if loadedFromFallback || !UserDefaults.standard.bool(forKey: migrationKeyPrefix + userId) {
                 if saveSnapshotToKeychain(snapshot, userId: userId) {
                     UserDefaults.standard.set(true, forKey: migrationKeyPrefix + userId)
                 }
@@ -111,7 +127,7 @@ enum AuthCredentialStorage {
 
         return AuthCredentialLoadResult(
             snapshot: nil,
-            isProtectedDataUnavailable: keychainLocked
+            isProtectedDataUnavailable: keychainUnavailable
         )
     }
 
@@ -133,21 +149,26 @@ enum AuthCredentialStorage {
 
     @discardableResult
     private static func saveSnapshotToKeychain(_ snapshot: AuthTokenSnapshot, userId: String) -> Bool {
-        do {
-            try KeychainHelper.save(snapshot.accessToken, service: KeychainHelper.Service.authTokens, account: KeychainHelper.accountKey(userId: userId, type: .accessToken))
-            try KeychainHelper.save(snapshot.refreshToken, service: KeychainHelper.Service.authTokens, account: KeychainHelper.accountKey(userId: userId, type: .refreshToken))
-            if let phpSessId = snapshot.phpSessId {
-                try KeychainHelper.save(phpSessId, service: KeychainHelper.Service.authTokens, account: KeychainHelper.accountKey(userId: userId, type: .phpsessid))
-            } else {
-                try KeychainHelper.delete(service: KeychainHelper.Service.authTokens, account: KeychainHelper.accountKey(userId: userId, type: .phpsessid))
+        for attempt in 0..<2 {
+            do {
+                try KeychainHelper.save(snapshot.accessToken, service: KeychainHelper.Service.authTokens, account: KeychainHelper.accountKey(userId: userId, type: .accessToken))
+                try KeychainHelper.save(snapshot.refreshToken, service: KeychainHelper.Service.authTokens, account: KeychainHelper.accountKey(userId: userId, type: .refreshToken))
+                if let phpSessId = snapshot.phpSessId {
+                    try KeychainHelper.save(phpSessId, service: KeychainHelper.Service.authTokens, account: KeychainHelper.accountKey(userId: userId, type: .phpsessid))
+                } else {
+                    try KeychainHelper.delete(service: KeychainHelper.Service.authTokens, account: KeychainHelper.accountKey(userId: userId, type: .phpsessid))
+                }
+                if let expiry = snapshot.tokenExpiryISO8601 {
+                    try KeychainHelper.save(expiry, service: KeychainHelper.Service.authTokens, account: KeychainHelper.accountKey(userId: userId, type: .tokenExpiry))
+                }
+                return true
+            } catch {
+                AppLog.auth.error("Failed to save tokens to keychain (attempt \(attempt + 1)/2) for \(userId, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                if attempt == 0 {
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
             }
-            if let expiry = snapshot.tokenExpiryISO8601 {
-                try KeychainHelper.save(expiry, service: KeychainHelper.Service.authTokens, account: KeychainHelper.accountKey(userId: userId, type: .tokenExpiry))
-            }
-            return true
-        } catch {
-            AppLog.auth.error("Failed to save tokens to keychain for \(userId, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            return false
         }
+        return false
     }
 }

@@ -75,6 +75,14 @@ enum KeychainHelper {
     enum Service {
         static let webDAV = (Bundle.main.bundleIdentifier ?? "Pixiv-SwiftUI") + ".webdav-sync"
         static let authTokens = (Bundle.main.bundleIdentifier ?? "com.pixiv.auth.tokens") + ".auth"
+        static let fallbackAuthTokens = "com.pixiv.auth.tokens.auth"
+
+        static var authTokenSearchOrder: [String] {
+            if authTokens == fallbackAuthTokens {
+                return [authTokens]
+            }
+            return [authTokens, fallbackAuthTokens]
+        }
     }
 
     enum AuthTokenType: String {
@@ -106,6 +114,21 @@ enum KeychainError: LocalizedError {
             return true
         }
         return false
+    }
+
+    var isTransientReadFailure: Bool {
+        switch self {
+        case .invalidData:
+            return false
+        case .unhandledStatus(let status):
+            return status == errSecInteractionNotAllowed
+                || status == errSecIO
+                || status == errSecNotAvailable
+                || status == errSecAllocate
+                || status == errSecDecode
+                || status == errSecAuthFailed
+                || status == errSecMissingEntitlement
+        }
     }
 
     var errorDescription: String? {

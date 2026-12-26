@@ -241,6 +241,8 @@ final class AccountStore: AuthSessionProtocol {
         )
         if saved {
             cachedTokenExpiry = Date().addingTimeInterval(TimeInterval(expiresIn))
+        } else {
+            AppLog.auth.error("保存令牌到钥匙串失败，本次仅在内存生效: \(account.userId, privacy: .public)")
         }
         return saved
     }
