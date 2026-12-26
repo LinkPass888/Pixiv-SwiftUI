@@ -23,6 +23,22 @@ jobs:
             printf '{"timestamp":"%s","tags":{}}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > Resources/tags.json
           fi
 
+      - name: Skip SwiftLint build plugin on Linux runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'INNER'
+          p = "Pixiv-SwiftUI.xcodeproj/project.pbxproj"
+          s = open(p, encoding="utf-8").read()
+          target = "\t\t\t\t85B5CA172F23197900ABA8E6 /* PBXTargetDependency */,\n"
+          if target in s:
+              s = s.replace(target, "", 1)
+              open(p, "w", encoding="utf-8").write(s)
+              print("Removed SwiftLintBuildToolPlugin target dependency for Linux CI run")
+          else:
+              print("SwiftLintBuildToolPlugin reference not found; continuing")
+          INNER
+
       - name: Build with Xcode on Linux ARM64
         uses: owngoal-dev/xcodebuild-linux-action-arm64@main
         with:
