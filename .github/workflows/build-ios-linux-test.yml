@@ -1,0 +1,98 @@
+name: Build iOS Test IPA (Linux ARM64 Experimental)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios-linux:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure tag data file exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -s Resources/tags.json ]]; then
+            mkdir -p Resources
+            printf '{"timestamp":"%s","tags":{}}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > Resources/tags.json
+          fi
+
+      - name: Build with Xcode on Linux ARM64
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@main
+        with:
+          prepare-swiftpm: "true"
+          timeout: "1800"
+          command: |
+            set -euo pipefail
+            cd /work/workspace
+            xcodebuild \
+              -project Pixiv-SwiftUI.xcodeproj \
+              -scheme Pixiv-SwiftUI \
+              -sdk iphoneos \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath /work/workspace/build/derived_data \
+              -clonedSourcePackagesDirPath /work/SourcePackages \
+              -disableAutomaticPackageResolution \
+              -skipPackageUpdates \
+              -skipMacroValidation \
+              -skipPackagePluginValidation \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              build
+
+      - name: Package IPA and debug symbols
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v zip >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y zip
+          fi
+          app_path=$(find build/derived_data -name "Pixiv-SwiftUI.app" -type d -path "*/Release-iphoneos/*" | head -n 1)
+          if [[ -z "$app_path" ]]; then
+            echo "ERROR: Pixiv-SwiftUI.app not found under build/derived_data"
+            find build/derived_data -maxdepth 4 -type d || true
+            exit 1
+          fi
+          echo "Found app: $app_path"
+          rm -rf build/Payload build/Pixiv-SwiftUI.ipa
+          mkdir -p build/Payload
+          cp -R "$app_path" build/Payload/
+          if [[ ! -f "build/Payload/Pixiv-SwiftUI.app/Pixiv-SwiftUI" ]]; then
+            echo "ERROR: executable missing in .app"
+            exit 1
+          fi
+          (cd build && zip -9 -r Pixiv-SwiftUI.ipa Payload)
+
+          dsym_path=$(find build -maxdepth 6 -type d -name "Pixiv-SwiftUI.app.dSYM" | head -n 1 || true)
+          if [[ -n "$dsym_path" ]]; then
+            rm -rf build/dsym build/Pixiv-SwiftUI-dSYM.zip
+            mkdir -p build/dsym
+            cp -R "$dsym_path" build/dsym/
+            (cd build/dsym && zip -9 -r -y ../Pixiv-SwiftUI-dSYM.zip Pixiv-SwiftUI.app.dSYM)
+          else
+            echo "::warning::dSYM not found"
+          fi
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pixiv-SwiftUI-linux.ipa
+          path: build/Pixiv-SwiftUI.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload debug symbols artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pixiv-SwiftUI-linux-dSYM
+          path: build/Pixiv-SwiftUI-dSYM.zip
+          if-no-files-found: ignore
+          retention-days: 7
