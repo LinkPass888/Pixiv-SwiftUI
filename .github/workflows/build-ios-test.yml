@@ -54,3 +54,25 @@ jobs:
           path: build/Pixiv-SwiftUI.ipa
           if-no-files-found: error
           retention-days: 7
+
+      - name: Package debug symbols
+        shell: bash
+        run: |
+          set -euo pipefail
+          dsym_path=$(find build -maxdepth 6 -type d -name "Pixiv-SwiftUI.app.dSYM" | head -n 1)
+          if [[ -z "$dsym_path" ]]; then
+            echo "::warning::未找到调试符号文件"
+            exit 0
+          fi
+          rm -rf build/dsym
+          mkdir -p build/dsym
+          cp -R "$dsym_path" build/dsym/
+          (cd build/dsym && zip -9 -r -y ../Pixiv-SwiftUI-dSYM.zip Pixiv-SwiftUI.app.dSYM)
+
+      - name: Upload debug symbols artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Pixiv-SwiftUI-dSYM
+          path: build/Pixiv-SwiftUI-dSYM.zip
+          if-no-files-found: ignore
+          retention-days: 7

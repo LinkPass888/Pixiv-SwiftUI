@@ -108,7 +108,26 @@ final class AccountStore: AuthSessionProtocol {
 
             await MainActor.run {
                 let mainContext = dataContainer.mainContext
-                self.accounts = ids.compactMap { mainContext.model(for: $0) as? AccountPersist }
+                var loaded = ids.compactMap { mainContext.model(for: $0) as? AccountPersist }
+
+                // 后台读到的记录没能全部交到主线程时，直接在主线程重新读取，避免把登录状态误判为丢失。
+                if loaded.count != ids.count {
+                    let refetched = (try? mainContext.fetch(FetchDescriptor<AccountPersist>())) ?? []
+                    AppLog.auth.error("启动时账号记录交接不完整: 后台读取 \(ids.count) 条, 主线程取回 \(loaded.count) 条, 重新读取 \(refetched.count) 条")
+                    if !refetched.isEmpty {
+                        loaded = refetched
+                    }
+                }
+
+                // 上次登录过的账号这次一条都没读到：再直接读一次；读不到也要留下记录，不能不声不响地退出登录。
+                if loaded.isEmpty, UserDefaults.standard.string(forKey: self.lastUserIdKey) != nil {
+                    let refetched = (try? mainContext.fetch(FetchDescriptor<AccountPersist>())) ?? []
+                    AppLog.auth.error("启动时未读到上次登录的账号记录, 重新读取 \(refetched.count) 条")
+                    loaded = refetched
+                }
+
+                AppLog.auth.debug("启动时读取账号记录 \(ids.count) 条, 可用 \(loaded.count) 条")
+                self.accounts = loaded
                 updateCurrentAccountFromAccounts()
                 self.isLoaded = true
             }
