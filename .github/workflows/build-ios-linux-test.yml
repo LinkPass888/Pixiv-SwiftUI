@@ -26,7 +26,7 @@ jobs:
       - name: Build with Xcode on Linux ARM64
         uses: owngoal-dev/xcodebuild-linux-action-arm64@main
         with:
-          prepare-swiftpm: "true"
+          prepare-swiftpm: "false"
           timeout: "1800"
           command: |
             set -euo pipefail
@@ -39,8 +39,6 @@ jobs:
               -destination 'generic/platform=iOS' \
               -derivedDataPath /work/workspace/build/derived_data \
               -clonedSourcePackagesDirPath /work/SourcePackages \
-              -disableAutomaticPackageResolution \
-              -skipPackageUpdates \
               -skipMacroValidation \
               -skipPackagePluginValidation \
               CODE_SIGNING_ALLOWED=NO \
