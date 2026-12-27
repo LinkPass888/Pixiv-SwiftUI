@@ -108,10 +108,12 @@ enum AuthCredentialStorage {
         let keychainPHPSESSID = loadKeychainItem(.phpsessid)
         let keychainExpiry = loadKeychainItem(.tokenExpiry)
 
-        if let keychainRefreshToken, !keychainRefreshToken.isEmpty {
+        let hasRefreshToken = !(keychainRefreshToken ?? "").isEmpty
+        let hasAccessToken = !(keychainAccessToken ?? "").isEmpty
+        if hasRefreshToken || hasAccessToken {
             let snapshot = AuthTokenSnapshot(
                 accessToken: keychainAccessToken ?? "",
-                refreshToken: keychainRefreshToken,
+                refreshToken: keychainRefreshToken ?? "",
                 phpSessId: keychainPHPSESSID,
                 tokenExpiryISO8601: keychainExpiry
             )

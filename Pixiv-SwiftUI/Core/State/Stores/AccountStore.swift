@@ -15,6 +15,24 @@ enum NavigationRequest: Equatable {
     case illustDetail(Illusts)
 }
 
+/// 账号资料的非敏感备份，仅用于 SwiftData 账号记录丢失时恢复；令牌始终只保存在 Keychain。
+nonisolated private struct AccountProfileBackup: Codable, Sendable {
+    let userId: String
+    let userImage: String
+    let deviceToken: String
+    let name: String
+    let account: String
+    let mailAddress: String
+    let isPremium: Int
+    let xRestrict: Int
+    let isMailAuthorized: Int
+    let webPHPSESSID: String?
+    let webYuidB: String?
+    let webPAbDId: String?
+    let webPAbId: String?
+    let webPAbId2: String?
+}
+
 /// 账户状态管理
 @MainActor
 @Observable
@@ -32,6 +50,8 @@ final class AccountStore: AuthSessionProtocol {
     private(set) var accountGeneration: UInt = 0
     private(set) var needsCredentialReloadOnActive: Bool = false
     private var cachedTokenExpiry: Date?
+    /// 启动时从钥匙串恢复登录态但缺少账号资料时，标记需要主动刷新补全昵称和头像
+    private var needsProfileRefreshAfterRecovery: Bool = false
 
     /// 获取当前用户 ID，未登录时返回 "guest"
     var currentUserId: String {
@@ -63,6 +83,7 @@ final class AccountStore: AuthSessionProtocol {
     }
 
     private let lastUserIdKey = "last_active_user_id"
+    private let accountBackupKey = "account_profile_backup_v1"
 
     /// 标记用户已尝试过登录（用于游客模式判断）
     private(set) var hasAttemptedLogin: Bool = false
@@ -120,10 +141,14 @@ final class AccountStore: AuthSessionProtocol {
                 }
 
                 // 上次登录过的账号这次一条都没读到：再直接读一次；读不到也要留下记录，不能不声不响地退出登录。
-                if loaded.isEmpty, UserDefaults.standard.string(forKey: self.lastUserIdKey) != nil {
+                if loaded.isEmpty, let lastUserId = UserDefaults.standard.string(forKey: self.lastUserIdKey), !lastUserId.isEmpty {
                     let refetched = (try? mainContext.fetch(FetchDescriptor<AccountPersist>())) ?? []
                     AppLog.auth.error("启动时未读到上次登录的账号记录, 重新读取 \(refetched.count) 条")
                     loaded = refetched
+                    if loaded.isEmpty,
+                       let recovered = self.recoverAccountFromKeychainIfPossible(userId: lastUserId, context: mainContext) {
+                        loaded = [recovered]
+                    }
                 }
 
                 AppLog.auth.debug("启动时读取账号记录 \(ids.count) 条, 可用 \(loaded.count) 条")
@@ -157,10 +182,11 @@ final class AccountStore: AuthSessionProtocol {
             // 从 Keychain 加载令牌
             let loadResult = loadTokensFromKeychain(for: account)
 
-            if !account.refreshToken.isEmpty {
+            if !account.refreshToken.isEmpty || !account.accessToken.isEmpty {
                 self.currentAccount = account
                 self.isLoggedIn = true
                 self.needsCredentialReloadOnActive = false
+                saveAccountBackup(for: account)
                 PixivAPI.shared.setAccessToken(account.accessToken)
                 PixivAPI.shared.setAjaxSessionCookies(
                     phpSessId: account.webPHPSESSID,
@@ -174,6 +200,7 @@ final class AccountStore: AuthSessionProtocol {
                 self.currentAccount = account
                 self.isLoggedIn = true
                 self.needsCredentialReloadOnActive = true
+                saveAccountBackup(for: account)
                 AppLog.auth.debug("设备尚未首次解锁，延迟加载账号凭证: \(account.userId, privacy: .public)")
                 PixivAPI.shared.setAccessToken("")
                 PixivAPI.shared.setAjaxSessionCookies(
@@ -206,12 +233,13 @@ final class AccountStore: AuthSessionProtocol {
     /// 设备解锁或回到前台后重新加载此前受保护的凭证
     func reloadCredentialsIfNeeded() {
         guard let account = currentAccount else { return }
-        guard needsCredentialReloadOnActive || account.refreshToken.isEmpty else { return }
+        guard needsCredentialReloadOnActive || (account.refreshToken.isEmpty && account.accessToken.isEmpty) else { return }
 
         let loadResult = loadTokensFromKeychain(for: account)
-        guard !account.refreshToken.isEmpty else {
+        guard !account.refreshToken.isEmpty || !account.accessToken.isEmpty else {
             if !loadResult.isProtectedDataUnavailable {
                 needsCredentialReloadOnActive = false
+                removePlaceholderAccountIfNeeded(account)
                 currentAccount = nil
                 isLoggedIn = false
                 AppLog.auth.error("账户凭证缺失，需要重新登录: \(account.userId, privacy: .public)")
@@ -223,6 +251,7 @@ final class AccountStore: AuthSessionProtocol {
 
         needsCredentialReloadOnActive = false
         isLoggedIn = true
+        saveAccountBackup(for: account)
         PixivAPI.shared.setAccessToken(account.accessToken)
         PixivAPI.shared.setAjaxSessionCookies(
             phpSessId: account.webPHPSESSID,
@@ -247,6 +276,146 @@ final class AccountStore: AuthSessionProtocol {
             cachedTokenExpiry = nil
         }
         return result
+    }
+
+    // MARK: - 账号资料备份与钥匙串恢复
+
+    private func isPlaceholderAccount(_ account: AccountPersist) -> Bool {
+        account.name.isEmpty && account.account.isEmpty && account.userImage.isEmpty
+    }
+
+    private func makeAccountBackup(from account: AccountPersist) -> AccountProfileBackup {
+        AccountProfileBackup(
+            userId: account.userId,
+            userImage: account.userImage,
+            deviceToken: account.deviceToken,
+            name: account.name,
+            account: account.account,
+            mailAddress: account.mailAddress,
+            isPremium: account.isPremium,
+            xRestrict: account.xRestrict,
+            isMailAuthorized: account.isMailAuthorized,
+            webPHPSESSID: account.webPHPSESSID,
+            webYuidB: account.webYuidB,
+            webPAbDId: account.webPAbDId,
+            webPAbId: account.webPAbId,
+            webPAbId2: account.webPAbId2
+        )
+    }
+
+    private func makeAccount(from backup: AccountProfileBackup) -> AccountPersist {
+        AccountPersist(
+            userId: backup.userId,
+            userImage: backup.userImage,
+            accessToken: "",
+            refreshToken: "",
+            deviceToken: backup.deviceToken,
+            name: backup.name,
+            account: backup.account,
+            mailAddress: backup.mailAddress,
+            passWord: "",
+            isPremium: backup.isPremium,
+            xRestrict: backup.xRestrict,
+            isMailAuthorized: backup.isMailAuthorized,
+            webPHPSESSID: backup.webPHPSESSID,
+            webYuidB: backup.webYuidB,
+            webPAbDId: backup.webPAbDId,
+            webPAbId: backup.webPAbId,
+            webPAbId2: backup.webPAbId2
+        )
+    }
+
+    private func loadAccountBackups() -> [String: AccountProfileBackup] {
+        guard let data = UserDefaults.standard.data(forKey: accountBackupKey) else { return [:] }
+        return (try? JSONDecoder().decode([String: AccountProfileBackup].self, from: data)) ?? [:]
+    }
+
+    private func persistAccountBackups(_ backups: [String: AccountProfileBackup]) {
+        if backups.isEmpty {
+            UserDefaults.standard.removeObject(forKey: accountBackupKey)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(backups) else {
+            AppLog.auth.error("保存账号资料备份失败: 编码失败")
+            return
+        }
+        UserDefaults.standard.set(data, forKey: accountBackupKey)
+    }
+
+    private func saveAccountBackup(for account: AccountPersist) {
+        guard !isPlaceholderAccount(account) else { return }
+        var backups = loadAccountBackups()
+        backups[account.userId] = makeAccountBackup(from: account)
+        persistAccountBackups(backups)
+    }
+
+    private func removeAccountBackup(userId: String) {
+        var backups = loadAccountBackups()
+        guard backups.removeValue(forKey: userId) != nil else { return }
+        persistAccountBackups(backups)
+    }
+
+    private func recoverAccountFromKeychainIfPossible(userId: String, context: ModelContext) -> AccountPersist? {
+        let loadResult = AuthCredentialStorage.loadTokens(userId: userId)
+        let snapshot = loadResult.snapshot
+        guard snapshot != nil || loadResult.isProtectedDataUnavailable else {
+            AppLog.auth.error("启动时未读到上次登录的账号记录，钥匙串中也没有可用凭证")
+            return nil
+        }
+
+        let backup = loadAccountBackups()[userId]
+        let account: AccountPersist
+        if let backup {
+            account = makeAccount(from: backup)
+        } else {
+            account = AccountPersist(
+                userId: userId,
+                userImage: "",
+                accessToken: "",
+                refreshToken: "",
+                deviceToken: "",
+                name: "",
+                account: "",
+                mailAddress: "",
+                passWord: "",
+                isPremium: 0,
+                xRestrict: 0,
+                isMailAuthorized: 0
+            )
+        }
+
+        if let snapshot {
+            account.accessToken = snapshot.accessToken
+            account.refreshToken = snapshot.refreshToken
+            if let phpsessid = snapshot.phpSessId, !phpsessid.isEmpty {
+                account.webPHPSESSID = phpsessid
+            }
+        }
+
+        context.insert(account)
+        do {
+            try context.save()
+        } catch {
+            AppLog.auth.error("从钥匙串恢复登录态时写回账号记录失败: \(error.localizedDescription, privacy: .public)")
+        }
+
+        let hasBackup = backup != nil
+        needsProfileRefreshAfterRecovery = !hasBackup || (backup?.name.isEmpty ?? true)
+        AppLog.auth.error("启动时从钥匙串恢复登录态 (含备份=\(hasBackup)) 令牌可用=\(snapshot != nil) 钥匙串暂时不可用=\(loadResult.isProtectedDataUnavailable)")
+        return account
+    }
+
+    private func removePlaceholderAccountIfNeeded(_ account: AccountPersist) {
+        guard isPlaceholderAccount(account) else { return }
+        let placeholderUserId = account.userId
+        accounts.removeAll { $0.userId == placeholderUserId }
+        let context = dataContainer.mainContext
+        context.delete(account)
+        try? context.save()
+        if UserDefaults.standard.string(forKey: lastUserIdKey) == placeholderUserId {
+            UserDefaults.standard.removeObject(forKey: lastUserIdKey)
+        }
+        AppLog.auth.error("钥匙串中无可用凭证，已清理启动时恢复的空壳账号记录")
     }
 
     @discardableResult
@@ -282,15 +451,20 @@ final class AccountStore: AuthSessionProtocol {
     func refreshTokenIfExpired() async {
         reloadCredentialsIfNeeded()
         guard let account = currentAccount, !account.refreshToken.isEmpty else { return }
-        guard isTokenExpired() else {
+        let needsProfileRefresh = (needsProfileRefreshAfterRecovery || isPlaceholderAccount(account))
+            && (account.name.isEmpty || account.account.isEmpty)
+        guard isTokenExpired() || needsProfileRefresh else {
             AppLog.token.debug("token 仍有效，跳过主动刷新")
             return
         }
 
-        AppLog.token.debug("token 已过期，主动刷新...")
+        AppLog.token.debug(needsProfileRefresh ? "恢复后的账号资料为空，主动刷新以补全用户信息..." : "token 已过期，主动刷新...")
 
         do {
             try await SessionManager.shared.refreshTokenIfNeeded(force: true)
+            if !account.name.isEmpty, !account.account.isEmpty {
+                needsProfileRefreshAfterRecovery = false
+            }
         } catch {
             // 静默失败 — NetworkClient 的失败重试兜底
             AppLog.token.debug("主动刷新失败，后续请求将自动重试: \(error.localizedDescription, privacy: .public)")
@@ -404,7 +578,13 @@ final class AccountStore: AuthSessionProtocol {
         loadAccounts()
 
         // 设置为重新加载后的托管对象，避免继续持有刚创建的非托管对象。
-        self.currentAccount = accounts.first(where: { $0.userId == targetUserId }) ?? account
+        if let savedAccount = accounts.first(where: { $0.userId == targetUserId }) {
+            self.currentAccount = savedAccount
+            saveAccountBackup(for: savedAccount)
+        } else {
+            self.currentAccount = account
+            saveAccountBackup(for: account)
+        }
         self.isLoggedIn = true
 
         // 清理缓存并重新加载数据
@@ -424,8 +604,9 @@ final class AccountStore: AuthSessionProtocol {
             try context.save()
         }
 
-        // 从 Keychain 删除
+        // 从 Keychain 和本地备份中删除，避免主动登出后又被自动恢复
         deleteTokensFromKeychain(userId: targetUserId)
+        removeAccountBackup(userId: targetUserId)
 
         loadAccounts()
     }
@@ -453,6 +634,7 @@ final class AccountStore: AuthSessionProtocol {
             guard saveTokensToKeychain(for: existing, expiresIn: expiresIn) else {
                 throw AppError.databaseError("无法更新钥匙串中的登录凭证")
             }
+            saveAccountBackup(for: existing)
         }
     }
 
@@ -480,6 +662,7 @@ final class AccountStore: AuthSessionProtocol {
             pAbId2: account.webPAbId2
         )
         UserDefaults.standard.set(account.userId, forKey: lastUserIdKey)
+        saveAccountBackup(for: account)
 
         await onAccountChanged()
         guard isTokenExpired() else { return }
@@ -552,6 +735,7 @@ final class AccountStore: AuthSessionProtocol {
 
         do {
             try dataContainer.save()
+            saveAccountBackup(for: current)
         } catch {
             self.error = AppError.databaseError("无法保存 Ajax 会话: \(error)")
         }
@@ -593,6 +777,7 @@ final class AccountStore: AuthSessionProtocol {
 
         current.userImage = userImage
         try dataContainer.save()
+        saveAccountBackup(for: current)
     }
 
     /// 刷新当前账户信息
